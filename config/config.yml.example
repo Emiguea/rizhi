@@ -1,0 +1,194 @@
+# Rizhi 日志分析与告警工具配置文件
+
+# 全局配置
+global:
+  log_level: info
+  log_file: log/rizhi.log
+  worker_threads: 4
+  queue_size: 10000
+
+# 日志源配置
+log_sources:
+  nginx:
+    enabled: true
+    type: nginx
+    path: /var/log/nginx/access.log
+    pattern: combined
+    service: web
+    tags:
+      - nginx
+      - web
+  app_server:
+    enabled: true
+    type: rails
+    path: /var/log/rails/production.log
+    pattern: rails
+    service: app
+    tags:
+      - rails
+      - app
+  database:
+    enabled: true
+    type: postgresql
+    path: /var/log/postgresql/postgresql.log
+    pattern: postgresql
+    service: db
+    tags:
+      - postgresql
+      - database
+
+# 日志解析模式配置
+parse_patterns:
+  nginx_combined: |
+    %{IPORHOST:client_ip} - %{USER:ident} \[%{HTTPDATE:timestamp}\] "%{WORD:method} %{URIPATHPARAM:path} HTTP/%{NUMBER:http_version}" %{NUMBER:status_code} %{NUMBER:body_bytes_sent} "%{URI:referrer}" "%{DATA:user_agent}"
+  nginx_main: |
+    %{IPORHOST:client_ip} - %{USER:ident} \[%{HTTPDATE:timestamp}\] "%{WORD:method} %{URIPATHPARAM:path} HTTP/%{NUMBER:http_version}" %{NUMBER:status_code} %{NUMBER:body_bytes_sent} "%{URI:referrer}" "%{DATA:user_agent}" %{NUMBER:request_time}
+  rails: |
+    Started %{WORD:method} "%{URIPATH:path}" for %{IPORHOST:client_ip} at %{TIMESTAMP_ISO8601:timestamp}
+    Processing by %{DATA:controller}#%{DATA:action} as %{WORD:format}
+    Completed %{NUMBER:status_code} %{WORD:status_text} in %{NUMBER:duration}ms (%{GREEDYDATA:details})
+  postgresql: |
+    %{TIMESTAMP_ISO8601:timestamp} %{USER:user}@%{HOST:host} %{GREEDYDATA:database} \[%{NUMBER:pid}\]: %{DATA:log_level}:  %{GREEDYDATA:message}
+
+# 阈值规则配置
+threshold_rules:
+  error_rate:
+    enabled: true
+    service: all
+    metric: error_rate
+    threshold: 5.0
+    window: 60
+    severity: critical
+    message: "错误率超过阈值: {{value}}%"
+  response_time:
+    enabled: true
+    service: all
+    metric: avg_response_time
+    threshold: 3000
+    window: 60
+    severity: warning
+    message: "平均响应时间超过阈值: {{value}}ms"
+  error_surge:
+    enabled: true
+    service: all
+    metric: error_count
+    threshold: 100
+    window: 60
+    severity: critical
+    message: "错误数激增: {{value}} errors"
+  qps_spike:
+    enabled: true
+    service: all
+    metric: qps
+    threshold: 1000
+    window: 60
+    severity: warning
+    message: "QPS突增: {{value}}"
+  slow_query:
+    enabled: true
+    service: db
+    metric: query_duration
+    threshold: 1000
+    window: 60
+    severity: warning
+    message: "慢查询检测: {{value}}ms"
+
+# 异常检测配置
+anomaly_detection:
+  enabled: true
+  algorithms:
+    zscore:
+      enabled: true
+      window: 300
+      threshold: 3.0
+    percentile:
+      enabled: true
+      window: 300
+      threshold: 99.0
+    exponential_smoothing:
+      enabled: true
+      alpha: 0.3
+      threshold: 2.0
+
+# 攻击特征检测
+attack_detection:
+  enabled: true
+  patterns:
+    sql_injection:
+      - "(?i)(union.*select|insert.*into|delete.*from|drop.*table|update.*set)"
+    xss:
+      - "(?i)(<script.*>|<.*javascript:|onerror=|onload=)"
+    path_traversal:
+      - "(\\.\\./|\\.\\.\\\\)"
+    command_injection:
+      - "(?i)(;.*&|&&.*;|\\|.*\\||\\|\\|.*;)"
+
+# 告警配置
+alerting:
+  enabled: true
+  deduplication_window: 300
+  aggregation_window: 60
+  max_aggregated_alerts: 10
+
+  channels:
+    email:
+      enabled: false
+      smtp:
+        address: smtp.example.com
+        port: 587
+        domain: example.com
+        user_name: alerts@example.com
+        password: your_password
+        authentication: plain
+        enable_starttls_auto: true
+      from: alerts@example.com
+      to:
+        - admin@example.com
+        - devops@example.com
+      severity:
+        - critical
+        - warning
+        - info
+    dingtalk:
+      enabled: false
+      webhook: https://oapi.dingtalk.com/robot/send?access_token=your_token
+      secret: your_secret
+      severity:
+        - critical
+        - warning
+    wework:
+      enabled: false
+      webhook: https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=your_key
+      severity:
+        - critical
+        - warning
+
+# 持久化配置
+persistence:
+  redis:
+    enabled: true
+    host: localhost
+    port: 6379
+    password: 
+    db: 0
+    ttl: 86400
+  influxdb:
+    enabled: true
+    host: localhost
+    port: 8086
+    username: admin
+    password: admin
+    database: rizhi
+    retention_policy: autogen
+    precision: s
+
+# 可视化配置
+web:
+  enabled: true
+  host: 0.0.0.0
+  port: 4567
+  environment: production
+  basic_auth:
+    enabled: false
+    username: admin
+    password: admin
