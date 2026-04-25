@@ -4,6 +4,8 @@ require 'json'
 
 module Rizhi
   class AlertManager
+    CLEANUP_INTERVAL = 60
+    
     def initialize(config, logger)
       @config = config
       @logger = logger
@@ -13,8 +15,11 @@ module Rizhi
       @aggregation_window = @alerting_config[:aggregation_window] || 60
       @max_aggregated_alerts = @alerting_config[:max_aggregated_alerts] || 10
       
-      @recent_alerts = Concurrent::Hash.new
-      @pending_aggregations = Concurrent::Hash.new
+      @recent_alerts = Concurrent::Map.new
+      @pending_aggregations = Concurrent::Map.new
+      
+      @last_cleanup = Concurrent::AtomicFixnum.new(Time.now.to_i)
+      @lock = Mutex.new
       
       @channels = initialize_channels
     end
@@ -63,15 +68,24 @@ module Rizhi
       key = deduplication_key(alert)
       now = Time.now.to_i
       
-      if @recent_alerts.key?(key)
-        last_seen = @recent_alerts[key]
-        if now - last_seen < @deduplication_window
-          @logger.debug("Alert deduplicated: #{alert[:message]}")
-          return true
+      maybe_cleanup(now)
+      
+      deduplicated = false
+      
+      @recent_alerts.compute(key) do |old_value|
+        if old_value && (now - old_value < @deduplication_window)
+          deduplicated = true
+          old_value
+        else
+          now
         end
       end
       
-      @recent_alerts[key] = now
+      if deduplicated
+        @logger.debug("Alert deduplicated: #{alert[:message]}")
+        return true
+      end
+      
       false
     end
 
@@ -89,41 +103,91 @@ module Rizhi
       
       now = Time.now.to_i
       
-      unless @pending_aggregations.key?(key)
-        @pending_aggregations[key] = {
-          service: service,
-          severity: alert[:severity],
-          alerts: [],
-          first_seen: now,
-          last_seen: now
-        }
+      aggregation_to_send = nil
+      
+      @pending_aggregations.compute(key) do |old_aggregation|
+        if old_aggregation
+          old_aggregation[:alerts] << alert
+          old_aggregation[:last_seen] = now
+          
+          if old_aggregation[:alerts].size >= @max_aggregated_alerts
+            aggregation_to_send = old_aggregation
+            Concurrent::NULL
+          else
+            old_aggregation
+          end
+        else
+          {
+            service: service,
+            severity: alert[:severity],
+            alerts: [alert],
+            first_seen: now,
+            last_seen: now
+          }
+        end
       end
       
-      aggregation = @pending_aggregations[key]
-      aggregation[:alerts] << alert
-      aggregation[:last_seen] = now
-      
-      if aggregation[:alerts].size >= @max_aggregated_alerts
-        send_aggregation(key, aggregation)
-        @pending_aggregations.delete(key)
-      end
+      send_aggregation(key, aggregation_to_send) if aggregation_to_send
     end
 
     def send_pending_aggregations
       now = Time.now.to_i
       
-      keys_to_send = []
+      aggregations_to_send = []
       
-      @pending_aggregations.each do |key, aggregation|
+      @pending_aggregations.each_pair do |key, aggregation|
         if now - aggregation[:first_seen] >= @aggregation_window
-          keys_to_send << key
+          sent = false
+          
+          @pending_aggregations.compute(key) do |current_aggregation|
+            if current_aggregation && current_aggregation[:first_seen] == aggregation[:first_seen]
+              aggregations_to_send << [key, current_aggregation]
+              sent = true
+              Concurrent::NULL
+            else
+              current_aggregation
+            end
+          end
+          
+          break if sent
         end
       end
       
-      keys_to_send.each do |key|
-        aggregation = @pending_aggregations.delete(key)
-        send_aggregation(key, aggregation) if aggregation
+      aggregations_to_send.each do |key, aggregation|
+        send_aggregation(key, aggregation)
       end
+    end
+
+    def maybe_cleanup(now)
+      last_cleanup = @last_cleanup.value
+      
+      return unless now - last_cleanup >= CLEANUP_INTERVAL
+      
+      @lock.synchronize do
+        current_last_cleanup = @last_cleanup.value
+        return unless now - current_last_cleanup >= CLEANUP_INTERVAL
+        
+        cleanup_expired_entries(now)
+        @last_cleanup.value = now
+      end
+    end
+
+    def cleanup_expired_entries(now)
+      @logger.debug('Cleaning up expired entries...')
+      
+      expired_keys = []
+      
+      @recent_alerts.each_pair do |key, last_seen|
+        if now - last_seen > @deduplication_window * 2
+          expired_keys << key
+        end
+      end
+      
+      expired_keys.each do |key|
+        @recent_alerts.delete(key)
+      end
+      
+      @logger.debug("Cleaned up #{expired_keys.size} expired entries from recent_alerts") unless expired_keys.empty?
     end
 
     def send_aggregation(key, aggregation)

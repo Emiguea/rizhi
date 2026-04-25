@@ -3,12 +3,15 @@ require 'securerandom'
 
 module Rizhi
   class AnomalyDetector
+    MAX_HISTORY_SIZE = 10000
+    
     def initialize(config, metrics_store, logger)
       @config = config
       @metrics_store = metrics_store
       @logger = logger
       @algorithms = load_algorithms
-      @history = Concurrent::Hash.new
+      @history = Concurrent::Map.new
+      @locks = Concurrent::Map.new
     end
 
     def check(log_entry)
@@ -24,19 +27,24 @@ module Rizhi
         next unless value.is_a?(Numeric)
         
         key = "#{service}:#{metric_name}"
-        history = get_history(key)
-        history << value
         
-        @algorithms.each do |algo_name, algo_config|
-          next unless algo_config[:enabled]
+        lock = get_lock(key)
+        
+        lock.synchronize do
+          history = get_history(key)
+          history << value
           
-          if anomaly = detect_anomaly(algo_name, algo_config, history, value)
-            alert = create_alert(algo_name, anomaly, metric_name, value, log_entry)
-            alerts << alert if alert
+          @algorithms.each do |algo_name, algo_config|
+            next unless algo_config[:enabled]
+            
+            if anomaly = detect_anomaly(algo_name, algo_config, history, value)
+              alert = create_alert(algo_name, anomaly, metric_name, value, log_entry)
+              alerts << alert if alert
+            end
           end
+          
+          trim_history(key, history)
         end
-        
-        trim_history(key, history)
       end
       
       alerts
@@ -87,15 +95,19 @@ module Rizhi
       metrics
     end
 
+    def get_lock(key)
+      @locks.compute(key) do |old_lock|
+        old_lock || Mutex.new
+      end
+    end
+
     def get_history(key)
       @history[key] ||= []
     end
 
     def trim_history(key, history)
-      max_size = 10000
-      
-      if history.size > max_size
-        @history[key] = history.last(max_size)
+      if history.size > MAX_HISTORY_SIZE
+        history.replace(history.last(MAX_HISTORY_SIZE))
       end
     end
 

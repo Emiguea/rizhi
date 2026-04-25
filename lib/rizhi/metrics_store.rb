@@ -2,11 +2,16 @@ require 'concurrent'
 
 module Rizhi
   class MetricsStore
+    MAX_AGE_SECONDS = 3600
+    CLEANUP_INTERVAL = 60
+    
     def initialize(config, logger)
       @config = config
       @logger = logger
-      @metrics = Concurrent::Hash.new
+      @metrics = Concurrent::Map.new
       @window_sizes = [1, 5, 15, 60, 300]
+      @last_cleanup = Concurrent::AtomicFixnum.new(Time.now.to_i)
+      @lock = Mutex.new
     end
 
     def record(log_entry)
@@ -15,6 +20,8 @@ module Rizhi
       service = log_entry[:service] || 'unknown'
       parsed = log_entry[:parsed]
       timestamp = Time.now.to_i
+      
+      maybe_cleanup(timestamp)
       
       record_request(service, timestamp)
       
@@ -135,10 +142,50 @@ module Rizhi
 
     private
 
+    def maybe_cleanup(now)
+      last_cleanup = @last_cleanup.value
+      
+      return unless now - last_cleanup >= CLEANUP_INTERVAL
+      
+      @lock.synchronize do
+        current_last_cleanup = @last_cleanup.value
+        return unless now - current_last_cleanup >= CLEANUP_INTERVAL
+        
+        cleanup_expired_entries(now)
+        @last_cleanup.value = now
+      end
+    end
+
+    def cleanup_expired_entries(now)
+      @logger.debug('Cleaning up expired metrics entries...')
+      
+      cutoff = now - MAX_AGE_SECONDS
+      
+      @metrics.each_pair do |service, service_metrics|
+        next unless service_metrics
+        
+        service_metrics.each_pair do |metric, data|
+          next unless data.is_a?(Concurrent::Map)
+          
+          expired_keys = []
+          
+          data.each_pair do |key, _|
+            if key.is_a?(Integer) && key < cutoff
+              expired_keys << key
+            end
+          end
+          
+          expired_keys.each { |key| data.delete(key) }
+        end
+        
+        if service_metrics[:slow_requests] && service_metrics[:slow_requests].is_a?(Array)
+          service_metrics[:slow_requests].keep_if { |req| req[:timestamp] >= cutoff }
+        end
+      end
+    end
+
     def record_request(service, timestamp)
-      ensure_service_metric(service, :request_count)
-      @metrics[service][:request_count][timestamp] ||= 0
-      @metrics[service][:request_count][timestamp] += 1
+      increment_counter(service, :request_count, timestamp)
     end
 
     def record_status_code(service, status_code, timestamp)
@@ -151,52 +198,123 @@ module Rizhi
                    :status_other
                  end
       
-      ensure_service_metric(service, category)
-      @metrics[service][category][timestamp] ||= 0
-      @metrics[service][category][timestamp] += 1
+      increment_counter(service, category, timestamp)
       
       if status_code >= 400
-        ensure_service_metric(service, :error_count)
-        @metrics[service][:error_count][timestamp] ||= 0
-        @metrics[service][:error_count][timestamp] += 1
+        increment_counter(service, :error_count, timestamp)
       end
     end
 
     def record_duration(service, duration, timestamp)
-      ensure_service_metric(service, :duration)
-      @metrics[service][:duration][timestamp] = duration
-      
-      if duration > 1000
-        ensure_service_metric(service, :slow_requests)
-        @metrics[service][:slow_requests] ||= []
-        @metrics[service][:slow_requests] << { duration: duration, timestamp: timestamp }
+      @metrics.compute(service) do |old_service_metrics|
+        service_metrics = old_service_metrics || Concurrent::Map.new
+        
+        service_metrics.compute(:duration) do |old_duration_map|
+          duration_map = old_duration_map || Concurrent::Map.new
+          duration_map[timestamp] = duration
+          duration_map
+        end
+        
+        if duration > 1000
+          service_metrics.compute(:slow_requests) do |old_slow_requests|
+            slow_requests = old_slow_requests || []
+            slow_requests << { duration: duration, timestamp: timestamp }
+            slow_requests.last(1000)
+          end
+        end
+        
+        service_metrics
       end
     end
 
     def record_bytes(service, bytes, timestamp)
-      ensure_service_metric(service, :bytes)
-      @metrics[service][:bytes][timestamp] = bytes
+      @metrics.compute(service) do |old_service_metrics|
+        service_metrics = old_service_metrics || Concurrent::Map.new
+        
+        service_metrics.compute(:bytes) do |old_bytes_map|
+          bytes_map = old_bytes_map || Concurrent::Map.new
+          bytes_map[timestamp] = bytes
+          bytes_map
+        end
+        
+        service_metrics
+      end
     end
 
     def record_http_request(service, parsed, timestamp)
       if parsed[:path]
-        ensure_service_metric(service, :paths)
-        @metrics[service][:paths][timestamp] ||= {}
-        @metrics[service][:paths][timestamp][parsed[:path]] ||= 0
-        @metrics[service][:paths][timestamp][parsed[:path]] += 1
+        record_path_count(service, parsed[:path], timestamp)
       end
       
       if parsed[:method]
-        ensure_service_metric(service, :methods)
-        @metrics[service][:methods][timestamp] ||= {}
-        @metrics[service][:methods][timestamp][parsed[:method]] ||= 0
-        @metrics[service][:methods][timestamp][parsed[:method]] += 1
+        record_method_count(service, parsed[:method], timestamp)
       end
     end
 
-    def ensure_service_metric(service, metric)
-      @metrics[service] ||= Concurrent::Hash.new
-      @metrics[service][metric] ||= Concurrent::Hash.new
+    def increment_counter(service, metric, timestamp)
+      @metrics.compute(service) do |old_service_metrics|
+        service_metrics = old_service_metrics || Concurrent::Map.new
+        
+        service_metrics.compute(metric) do |old_counter_map|
+          counter_map = old_counter_map || Concurrent::Map.new
+          
+          counter_map.compute(timestamp) do |old_value|
+            (old_value || 0) + 1
+          end
+          
+          counter_map
+        end
+        
+        service_metrics
+      end
+    end
+
+    def record_path_count(service, path, timestamp)
+      @metrics.compute(service) do |old_service_metrics|
+        service_metrics = old_service_metrics || Concurrent::Map.new
+        
+        service_metrics.compute(:paths) do |old_paths_map|
+          paths_map = old_paths_map || Concurrent::Map.new
+          
+          paths_map.compute(timestamp) do |old_ts_map|
+            ts_map = old_ts_map || Concurrent::Map.new
+            
+            ts_map.compute(path) do |old_count|
+              (old_count || 0) + 1
+            end
+            
+            ts_map
+          end
+          
+          paths_map
+        end
+        
+        service_metrics
+      end
+    end
+
+    def record_method_count(service, method, timestamp)
+      @metrics.compute(service) do |old_service_metrics|
+        service_metrics = old_service_metrics || Concurrent::Map.new
+        
+        service_metrics.compute(:methods) do |old_methods_map|
+          methods_map = old_methods_map || Concurrent::Map.new
+          
+          methods_map.compute(timestamp) do |old_ts_map|
+            ts_map = old_ts_map || Concurrent::Map.new
+            
+            ts_map.compute(method) do |old_count|
+              (old_count || 0) + 1
+            end
+            
+            ts_map
+          end
+          
+          methods_map
+        end
+        
+        service_metrics
+      end
     end
 
     def percentile(values, percentile)
