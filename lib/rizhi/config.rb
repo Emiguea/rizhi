@@ -30,6 +30,14 @@ module Rizhi
         deduplication_window: 300,
         aggregation_window: 60,
         max_aggregated_alerts: 10,
+        root_cause_detection: {
+          enabled: true,
+          window: 60
+        },
+        alert_compression: {
+          enabled: true,
+          window: 300
+        },
         channels: {}
       },
       persistence: {

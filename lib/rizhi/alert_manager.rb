@@ -1,10 +1,25 @@
 require 'concurrent'
 require 'securerandom'
 require 'json'
+require 'set'
 
 module Rizhi
   class AlertManager
     CLEANUP_INTERVAL = 60
+    
+    ROOT_CAUSE_RULES = [
+      {
+        name: 'database_connection_pool_exhaustion',
+        display_name: '数据库连接池耗尽',
+        required_alerts: [
+          { type: 'threshold', metric: 'error_count', pattern: '502' },
+          { type: 'anomaly', metric: 'duration', pattern: 'timeout' },
+          { type: 'threshold', metric: 'query_duration', pattern: 'slow_query' }
+        ],
+        window: 60,
+        severity: 'critical'
+      }
+    ].freeze
     
     def initialize(config, logger)
       @config = config
@@ -15,8 +30,19 @@ module Rizhi
       @aggregation_window = @alerting_config[:aggregation_window] || 60
       @max_aggregated_alerts = @alerting_config[:max_aggregated_alerts] || 10
       
+      root_cause_config = @alerting_config[:root_cause_detection] || {}
+      @root_cause_enabled = root_cause_config[:enabled] != false
+      @root_cause_window = root_cause_config[:window] || 60
+      
+      compression_config = @alerting_config[:alert_compression] || {}
+      @compression_enabled = compression_config[:enabled] != false
+      @compression_window = compression_config[:window] || 300
+      
       @recent_alerts = Concurrent::Map.new
       @pending_aggregations = Concurrent::Map.new
+      
+      @root_cause_tracker = Concurrent::Map.new
+      @compression_tracker = Concurrent::Map.new
       
       @last_cleanup = Concurrent::AtomicFixnum.new(Time.now.to_i)
       @lock = Mutex.new
@@ -29,6 +55,20 @@ module Rizhi
       
       alerts.each do |alert|
         next unless valid_alert?(alert)
+        
+        if @root_cause_enabled
+          root_cause_alert = detect_root_cause(alert)
+          if root_cause_alert
+            suppress_original_alerts(root_cause_alert)
+            aggregate(root_cause_alert)
+            next
+          end
+        end
+        
+        if @compression_enabled
+          compressed = compress_alert(alert)
+          next if compressed
+        end
         
         deduplicated = deduplicate(alert)
         next if deduplicated
@@ -64,9 +104,225 @@ module Rizhi
       alert.is_a?(Hash) && alert[:id] && alert[:message]
     end
 
+    def detect_root_cause(alert)
+      now = Time.now.to_i
+      
+      ROOT_CAUSE_RULES.each do |rule|
+        rule_key = rule[:name]
+        
+        alert_category = categorize_alert(alert, rule)
+        next unless alert_category
+        
+        tracked_alerts = nil
+        
+        @root_cause_tracker.compute(rule_key) do |old_tracker|
+          tracker = old_tracker || {
+            alerts: {},
+            first_seen: now,
+            categories_found: Set.new
+          }
+          
+          tracker[:alerts][alert_category] ||= []
+          tracker[:alerts][alert_category] << alert
+          tracker[:categories_found].add(alert_category)
+          
+          tracker[:alerts][alert_category].select! do |a|
+            (now - (a[:timestamp]&.to_i || now)) <= (rule[:window] || @root_cause_window)
+          end
+          
+          all_required_found = rule[:required_alerts].all? do |required|
+            required_category = categorize_required_alert(required)
+            tracker[:categories_found].include?(required_category) &&
+              tracker[:alerts][required_category]&.any?
+          end
+          
+          if all_required_found
+            tracked_alerts = tracker[:alerts].values.flatten
+            { alerts: {}, first_seen: now, categories_found: Set.new }
+          else
+            tracker
+          end
+        end
+        
+        if tracked_alerts
+          return create_root_cause_alert(rule, tracked_alerts)
+        end
+      end
+      
+      nil
+    end
+
+    def categorize_alert(alert, rule)
+      rule[:required_alerts].each do |required|
+        category = categorize_required_alert(required)
+        return category if alert_matches_required?(alert, required)
+      end
+      nil
+    end
+
+    def categorize_required_alert(required)
+      "#{required[:type]}:#{required[:metric]}:#{required[:pattern]}"
+    end
+
+    def alert_matches_required?(alert, required)
+      return false unless alert[:type].to_s == required[:type].to_s
+      return false unless alert[:metric].to_s == required[:metric].to_s
+      
+      message = alert[:message] || ''
+      pattern = required[:pattern]
+      
+      message.include?(pattern) || message.downcase.include?(pattern.downcase)
+    end
+
+    def create_root_cause_alert(rule, original_alerts)
+      {
+        id: SecureRandom.uuid,
+        type: 'root_cause',
+        rule_name: rule[:name],
+        display_name: rule[:display_name],
+        service: 'system',
+        severity: rule[:severity] || 'critical',
+        message: "根因事件: #{rule[:display_name]} (聚合了 #{original_alerts.size} 条相关告警)",
+        value: original_alerts.size,
+        timestamp: Time.now,
+        context: {
+          original_alerts: original_alerts.map do |a|
+            {
+              id: a[:id],
+              type: a[:type],
+              message: a[:message],
+              service: a[:service]
+            }
+          end
+        }
+      }
+    end
+
+    def suppress_original_alerts(root_cause_alert)
+      original_alerts = root_cause_alert.dig(:context, :original_alerts) || []
+      original_alerts.each do |alert_info|
+        key = "suppressed:#{alert_info[:id]}"
+        @recent_alerts[key] = Time.now.to_i
+      end
+      @logger.info("根因事件 #{root_cause_alert[:display_name]} 已聚合 #{original_alerts.size} 条告警")
+    end
+
+    def compress_alert(alert)
+      return false unless timeout_alert?(alert)
+      
+      interface_key = extract_interface_key(alert)
+      return false unless interface_key
+      
+      now = Time.now.to_i
+      compressed = false
+      summary_update = nil
+      
+      @compression_tracker.compute(interface_key) do |old_tracker|
+        if old_tracker
+          window = @compression_window
+          
+          if now - old_tracker[:first_seen] <= window
+            old_tracker[:count] += 1
+            old_tracker[:last_seen] = now
+            
+            if old_tracker[:count] > 1
+              compressed = true
+              
+              if old_tracker[:count] % 5 == 0 || old_tracker[:count] == 2
+                summary_update = create_summary_alert(alert, old_tracker[:count])
+              end
+            end
+            
+            old_tracker
+          else
+            {
+              count: 1,
+              first_seen: now,
+              last_seen: now,
+              first_alert: alert
+            }
+          end
+        else
+          {
+            count: 1,
+            first_seen: now,
+            last_seen: now,
+            first_alert: alert
+          }
+        end
+      end
+      
+      if summary_update
+        @logger.debug("发送摘要更新: 接口 #{interface_key} 累计超时 #{summary_update[:context][:total_count]} 次")
+        aggregate(summary_update)
+      end
+      
+      if compressed
+        @logger.debug("告警已压缩: #{alert[:message]} (接口: #{interface_key})")
+      end
+      
+      compressed
+    end
+
+    def timeout_alert?(alert)
+      message = alert[:message] || ''
+      metric = alert[:metric].to_s
+      
+      metric == 'duration' ||
+        message.include?('timeout') ||
+        message.include?('超时') ||
+        message.include?('504') ||
+        message.include?('502')
+    end
+
+    def extract_interface_key(alert)
+      context = alert[:context] || {}
+      log_entry = context[:log_entry] || {}
+      parsed = log_entry[:parsed] || {}
+      
+      path = parsed[:path]
+      method = parsed[:method]
+      service = alert[:service] || 'unknown'
+      
+      if path && method
+        "#{service}:#{method}:#{normalize_path(path)}"
+      elsif path
+        "#{service}:#{normalize_path(path)}"
+      else
+        nil
+      end
+    end
+
+    def normalize_path(path)
+      path.gsub(/\/\d+/, '/:id')
+          .gsub(/\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}/i, '/:uuid')
+          .gsub(/\/[a-f0-9]{24}/i, '/:objectid')
+    end
+
+    def create_summary_alert(original_alert, count)
+      {
+        id: SecureRandom.uuid,
+        type: 'summary_update',
+        service: original_alert[:service],
+        severity: original_alert[:severity],
+        message: "摘要更新: 接口超时累计 #{count} 次",
+        timestamp: Time.now,
+        context: {
+          original_alert_id: original_alert[:id],
+          total_count: count,
+          interface: extract_interface_key(original_alert)
+        }
+      }
+    end
+
     def deduplicate(alert)
       key = deduplication_key(alert)
       now = Time.now.to_i
+      
+      if @recent_alerts.key?("suppressed:#{alert[:id]}")
+        @logger.debug("Alert suppressed by root cause: #{alert[:message]}")
+        return true
+      end
       
       maybe_cleanup(now)
       
@@ -188,6 +444,32 @@ module Rizhi
       end
       
       @logger.debug("Cleaned up #{expired_keys.size} expired entries from recent_alerts") unless expired_keys.empty?
+      
+      expired_compression_keys = []
+      @compression_tracker.each_pair do |key, tracker|
+        if now - tracker[:last_seen] > @compression_window * 2
+          expired_compression_keys << key
+        end
+      end
+      
+      expired_compression_keys.each do |key|
+        @compression_tracker.delete(key)
+      end
+      
+      @logger.debug("Cleaned up #{expired_compression_keys.size} expired entries from compression_tracker") unless expired_compression_keys.empty?
+      
+      expired_root_cause_keys = []
+      @root_cause_tracker.each_pair do |key, tracker|
+        if tracker[:first_seen] && (now - tracker[:first_seen] > @root_cause_window * 2)
+          expired_root_cause_keys << key
+        end
+      end
+      
+      expired_root_cause_keys.each do |key|
+        @root_cause_tracker.delete(key)
+      end
+      
+      @logger.debug("Cleaned up #{expired_root_cause_keys.size} expired entries from root_cause_tracker") unless expired_root_cause_keys.empty?
     end
 
     def send_aggregation(key, aggregation)
@@ -224,6 +506,14 @@ module Rizhi
         extract_context_snippet(alert)
       end.compact
       
+      if first_alert[:type] == 'root_cause'
+        return build_root_cause_alert(first_alert, alerts)
+      end
+      
+      if first_alert[:type] == 'summary_update'
+        return build_summary_update_alert(first_alert, alerts)
+      end
+      
       {
         id: SecureRandom.uuid,
         aggregated: true,
@@ -241,6 +531,46 @@ module Rizhi
           snippets: context_snippets
         },
         timestamp: Time.now
+      }
+    end
+
+    def build_root_cause_alert(root_cause_alert, alerts)
+      original_alerts = root_cause_alert.dig(:context, :original_alerts) || []
+      
+      {
+        id: root_cause_alert[:id],
+        aggregated: true,
+        root_cause: true,
+        rule_name: root_cause_alert[:rule_name],
+        display_name: root_cause_alert[:display_name],
+        service: root_cause_alert[:service],
+        severity: root_cause_alert[:severity],
+        type: root_cause_alert[:type],
+        message: "[根因事件] #{root_cause_alert[:display_name]}",
+        details: {
+          aggregated_alerts_count: original_alerts.size,
+          original_alerts: original_alerts,
+          first_seen: root_cause_alert[:timestamp]
+        },
+        timestamp: root_cause_alert[:timestamp]
+      }
+    end
+
+    def build_summary_update_alert(summary_alert, alerts)
+      {
+        id: summary_alert[:id],
+        aggregated: true,
+        summary_update: true,
+        service: summary_alert[:service],
+        severity: summary_alert[:severity],
+        type: summary_alert[:type],
+        message: "[摘要更新] #{summary_alert[:message]}",
+        details: {
+          total_count: summary_alert.dig(:context, :total_count),
+          interface: summary_alert.dig(:context, :interface),
+          original_alert_id: summary_alert.dig(:context, :original_alert_id)
+        },
+        timestamp: summary_alert[:timestamp]
       }
     end
 
@@ -325,7 +655,42 @@ module Rizhi
       body << alert[:message]
       body << ""
       
-      if alert[:aggregated]
+      if alert[:root_cause]
+        body << "=" * 80
+        body << "根因事件详情"
+        body << "=" * 80
+        body << ""
+        body << "规则名称: #{alert[:rule_name]}"
+        body << "显示名称: #{alert[:display_name]}"
+        body << "聚合告警数: #{alert.dig(:details, :aggregated_alerts_count)}"
+        body << ""
+        
+        if alert.dig(:details, :original_alerts)
+          body << "原始告警列表:"
+          body << "-" * 80
+          alert[:details][:original_alerts].each_with_index do |orig, idx|
+            body << ""
+            body << "告警 #{idx + 1}:"
+            body << "  类型: #{orig[:type]}"
+            body << "  服务: #{orig[:service]}"
+            body << "  消息: #{orig[:message]}"
+          end
+          body << ""
+        end
+      end
+      
+      if alert[:summary_update]
+        body << "=" * 80
+        body << "摘要更新详情"
+        body << "=" * 80
+        body << ""
+        body << "累计次数: #{alert.dig(:details, :total_count)}"
+        body << "接口: #{alert.dig(:details, :interface)}"
+        body << "原始告警ID: #{alert.dig(:details, :original_alert_id)}"
+        body << ""
+      end
+      
+      if alert[:aggregated] && !alert[:root_cause] && !alert[:summary_update]
         body << "Aggregated Count: #{alert[:count]}"
         body << ""
         
@@ -420,7 +785,14 @@ module Rizhi
       }
       
       emoji = severity_emoji[alert[:severity]] || '⚪'
-      title = "#{emoji} Rizhi Alert - #{alert[:service]}"
+      
+      title = if alert[:root_cause]
+                "#{emoji} [根因事件] Rizhi Alert - #{alert[:display_name]}"
+              elsif alert[:summary_update]
+                "#{emoji} [摘要更新] Rizhi Alert - #{alert[:service]}"
+              else
+                "#{emoji} Rizhi Alert - #{alert[:service]}"
+              end
       
       content = []
       content << "**Service:** #{alert[:service]}"
@@ -431,7 +803,29 @@ module Rizhi
       content << "**Message:**"
       content << alert[:message]
       
-      if alert[:aggregated]
+      if alert[:root_cause]
+        content << ""
+        content << "**根因事件详情:**"
+        content << "- 规则名称: #{alert[:rule_name]}"
+        content << "- 聚合告警数: #{alert.dig(:details, :aggregated_alerts_count)}"
+        
+        if alert.dig(:details, :original_alerts)
+          content << ""
+          content << "**原始告警:**"
+          alert[:details][:original_alerts].first(5).each_with_index do |orig, idx|
+            content << "#{idx + 1}. [#{orig[:type]}] #{orig[:service]}: #{orig[:message][0..50]}"
+          end
+        end
+      end
+      
+      if alert[:summary_update]
+        content << ""
+        content << "**摘要更新详情:**"
+        content << "- 累计次数: #{alert.dig(:details, :total_count)}"
+        content << "- 接口: #{alert.dig(:details, :interface)}"
+      end
+      
+      if alert[:aggregated] && !alert[:root_cause] && !alert[:summary_update]
         content << ""
         content << "**Aggregated Count:** #{alert[:count]}"
         
@@ -489,7 +883,15 @@ module Rizhi
       color = severity_color[alert[:severity]] || 'normal'
       
       content = []
-      content << "**Rizhi Alert Notification**"
+      
+      if alert[:root_cause]
+        content << "**[根因事件] Rizhi Alert Notification**"
+      elsif alert[:summary_update]
+        content << "**[摘要更新] Rizhi Alert Notification**"
+      else
+        content << "**Rizhi Alert Notification**"
+      end
+      
       content << ""
       content << "Service: #{alert[:service]}"
       content << "Severity: #{alert[:severity].upcase}"
@@ -499,7 +901,22 @@ module Rizhi
       content << "Message:"
       content << alert[:message]
       
-      if alert[:aggregated]
+      if alert[:root_cause]
+        content << ""
+        content << "根因事件详情:"
+        content << "- 规则名称: #{alert[:rule_name]}"
+        content << "- 显示名称: #{alert[:display_name]}"
+        content << "- 聚合告警数: #{alert.dig(:details, :aggregated_alerts_count)}"
+      end
+      
+      if alert[:summary_update]
+        content << ""
+        content << "摘要更新详情:"
+        content << "- 累计次数: #{alert.dig(:details, :total_count)}"
+        content << "- 接口: #{alert.dig(:details, :interface)}"
+      end
+      
+      if alert[:aggregated] && !alert[:root_cause] && !alert[:summary_update]
         content << ""
         content << "Aggregated Count: #{alert[:count]}"
       end
