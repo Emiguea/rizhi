@@ -184,6 +184,71 @@ module Rizhi
       )
     end
     
+    get '/api/rules' do
+      rules = if settings.alert_manager
+        settings.alert_manager.get_rules
+      else
+        []
+      end
+      
+      json rules: rules, count: rules.size
+    end
+    
+    post '/api/rules/reload' do
+      if settings.alert_manager
+        success = settings.alert_manager.reload_rules
+        if success
+          json status: 'ok', message: 'Rules reloaded successfully'
+        else
+          status 500
+          json status: 'error', message: 'Failed to reload rules'
+        end
+      else
+        status 503
+        json status: 'error', message: 'Alert manager not available'
+      end
+    end
+    
+    post '/api/rules' do
+      begin
+        rule_data = JSON.parse(request.body.read, symbolize_names: true)
+        
+        if settings.alert_manager
+          success = settings.alert_manager.add_rule(rule_data)
+          if success
+            status 201
+            json status: 'ok', message: 'Rule added successfully', rule: rule_data
+          else
+            status 400
+            json status: 'error', message: 'Failed to add rule'
+          end
+        else
+          status 503
+          json status: 'error', message: 'Alert manager not available'
+        end
+      rescue JSON::ParserError => e
+        status 400
+        json status: 'error', message: "Invalid JSON: #{e.message}"
+      end
+    end
+    
+    delete '/api/rules/:name' do
+      rule_name = params[:name]
+      
+      if settings.alert_manager
+        success = settings.alert_manager.remove_rule(rule_name)
+        if success
+          json status: 'ok', message: "Rule '#{rule_name}' removed successfully"
+        else
+          status 404
+          json status: 'error', message: "Rule '#{rule_name}' not found"
+        end
+      else
+        status 503
+        json status: 'error', message: 'Alert manager not available'
+      end
+    end
+    
     private
     
     def generate_qps_data(service, window_seconds)

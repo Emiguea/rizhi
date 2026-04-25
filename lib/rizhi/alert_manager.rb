@@ -2,28 +2,122 @@ require 'concurrent'
 require 'securerandom'
 require 'json'
 require 'set'
+require 'yaml'
 
 module Rizhi
+  class ExactMatcher
+    def self.match?(alert_value, condition_value)
+      alert_value.to_s == condition_value.to_s
+    end
+  end
+
+  class RegexMatcher
+    def self.match?(alert_value, condition)
+      pattern = condition[:pattern] || condition[:value]
+      return false unless pattern
+      
+      regex = Regexp.new(pattern, Regexp::IGNORECASE)
+      alert_value.to_s =~ regex
+    rescue RegexpError
+      false
+    end
+  end
+
+  class RangeMatcher
+    def self.match?(alert_value, condition)
+      return false unless alert_value.is_a?(Numeric)
+      
+      min = condition[:min]
+      max = condition[:max]
+      
+      result = true
+      result = result && alert_value >= min if min
+      result = result && alert_value <= max if max
+      result
+    end
+  end
+
+  class RuleMatcher
+    MATCHERS = {
+      exact: ExactMatcher,
+      regex: RegexMatcher,
+      range: RangeMatcher
+    }.freeze
+
+    def self.match?(alert, condition)
+      field = condition[:field] || :message
+      operator = (condition[:operator] || 'regex').to_sym
+      
+      alert_value = extract_alert_value(alert, field)
+      return false if alert_value.nil?
+      
+      matcher = MATCHERS[operator] || RegexMatcher
+      matcher.match?(alert_value, condition)
+    end
+
+    def self.extract_alert_value(alert, field)
+      field = field.to_sym
+      
+      case field
+      when :message
+        alert[:message]
+      when :type
+        alert[:type]
+      when :metric
+        alert[:metric]
+      when :severity
+        alert[:severity]
+      when :service
+        alert[:service]
+      when :value
+        alert[:value]
+      else
+        alert[field] || alert.dig(:context, :log_entry, :parsed, field)
+      end
+    end
+  end
+
   class AlertManager
     CLEANUP_INTERVAL = 60
-    
-    ROOT_CAUSE_RULES = [
+    REDIS_RULES_KEY = 'rizhi:root_cause_rules'
+
+    DEFAULT_ROOT_CAUSE_RULES = [
       {
         name: 'database_connection_pool_exhaustion',
         display_name: '数据库连接池耗尽',
-        required_alerts: [
-          { type: 'threshold', metric: 'error_count', pattern: '502' },
-          { type: 'anomaly', metric: 'duration', pattern: 'timeout' },
-          { type: 'threshold', metric: 'query_duration', pattern: 'slow_query' }
-        ],
+        enabled: true,
         window: 60,
-        severity: 'critical'
+        severity: 'critical',
+        conditions: [
+          {
+            type: 'threshold',
+            metric: 'error_count',
+            field: 'message',
+            operator: 'regex',
+            pattern: '502'
+          },
+          {
+            type: 'anomaly',
+            metric: 'duration',
+            field: 'message',
+            operator: 'regex',
+            pattern: 'timeout|超时'
+          },
+          {
+            type: 'threshold',
+            metric: 'query_duration',
+            field: 'message',
+            operator: 'regex',
+            pattern: 'slow_query|慢查询'
+          }
+        ]
       }
     ].freeze
     
-    def initialize(config, logger)
+    def initialize(config, logger, redis_store = nil)
       @config = config
       @logger = logger
+      @redis_store = redis_store
       @alerting_config = @config[:alerting] || {}
       
       @deduplication_window = @alerting_config[:deduplication_window] || 300
@@ -38,16 +132,20 @@ module Rizhi
       @compression_enabled = compression_config[:enabled] != false
       @compression_window = compression_config[:window] || 300
       
+      @root_cause_rules = Concurrent::Map.new
+      @root_cause_tracker = Concurrent::Map.new
+      
       @recent_alerts = Concurrent::Map.new
       @pending_aggregations = Concurrent::Map.new
-      
-      @root_cause_tracker = Concurrent::Map.new
       @compression_tracker = Concurrent::Map.new
       
       @last_cleanup = Concurrent::AtomicFixnum.new(Time.now.to_i)
       @lock = Mutex.new
+      @rules_lock = Mutex.new
       
       @channels = initialize_channels
+      
+      load_rules
     end
 
     def process(alerts)
@@ -79,6 +177,55 @@ module Rizhi
       send_pending_aggregations
     end
 
+    def reload_rules
+      @rules_lock.synchronize do
+        load_rules
+        @root_cause_tracker.clear
+        @logger.info('Root cause rules reloaded successfully')
+        true
+      end
+    rescue => e
+      @logger.error("Failed to reload rules: #{e.message}")
+      false
+    end
+
+    def get_rules
+      @root_cause_rules.values.map { |rule| rule.to_h }
+    end
+
+    def add_rule(rule_data)
+      @rules_lock.synchronize do
+        rule_name = rule_data[:name] || rule_data['name']
+        return false unless rule_name
+        
+        rule = normalize_rule(rule_data)
+        @root_cause_rules[rule_name] = OpenStruct.new(rule)
+        
+        save_rules_to_redis if @redis_store
+        
+        @logger.info("Rule added: #{rule_name}")
+        true
+      end
+    end
+
+    def remove_rule(rule_name)
+      @rules_lock.synchronize do
+        if @root_cause_rules.key?(rule_name)
+          @root_cause_rules.delete(rule_name)
+          save_rules_to_redis if @redis_store
+          @logger.info("Rule removed: #{rule_name}")
+          true
+        else
+          false
+        end
+      end
+    end
+
+    def set_redis_store(redis_store)
+      @redis_store = redis_store
+      reload_rules
+    end
+
     private
 
     def initialize_channels
@@ -104,41 +251,153 @@ module Rizhi
       alert.is_a?(Hash) && alert[:id] && alert[:message]
     end
 
+    def load_rules
+      rules = {}
+      
+      config_rules = load_rules_from_config
+      config_rules.each do |rule|
+        rules[rule[:name]] = OpenStruct.new(rule)
+      end
+      
+      redis_rules = load_rules_from_redis
+      redis_rules.each do |rule|
+        rules[rule[:name]] = OpenStruct.new(rule)
+      end
+      
+      if rules.empty?
+        DEFAULT_ROOT_CAUSE_RULES.each do |rule|
+          rules[rule[:name]] = OpenStruct.new(rule)
+        end
+      end
+      
+      @root_cause_rules = Concurrent::Map.new
+      rules.each do |name, rule|
+        @root_cause_rules[name] = rule
+      end
+      
+      @logger.info("Loaded #{@root_cause_rules.size} root cause rules")
+    end
+
+    def load_rules_from_config
+      rules_config = @alerting_config.dig(:root_cause_detection, :rules)
+      return [] unless rules_config
+      
+      rules_config.map do |rule_data|
+        normalize_rule(rule_data)
+      end.compact
+    end
+
+    def load_rules_from_redis
+      return [] unless @redis_store
+      
+      redis_client = @redis_store.instance_variable_get(:@client)
+      return [] unless redis_client
+      
+      rules_json = redis_client.get(REDIS_RULES_KEY)
+      return [] unless rules_json
+      
+      begin
+        rules = JSON.parse(rules_json, symbolize_names: true)
+        rules.map { |rule| normalize_rule(rule) }
+      rescue JSON::ParserError => e
+        @logger.error("Failed to parse rules from Redis: #{e.message}")
+        []
+      end
+    end
+
+    def save_rules_to_redis
+      return unless @redis_store
+      
+      redis_client = @redis_store.instance_variable_get(:@client)
+      return unless redis_client
+      
+      rules = @root_cause_rules.values.map do |rule|
+        rule.to_h
+      end
+      
+      redis_client.set(REDIS_RULES_KEY, rules.to_json)
+      @logger.debug("Saved #{rules.size} rules to Redis")
+    end
+
+    def normalize_rule(rule_data)
+      return nil unless rule_data[:name] || rule_data['name']
+      
+      name = rule_data[:name] || rule_data['name']
+      
+      {
+        name: name,
+        display_name: rule_data[:display_name] || rule_data['display_name'] || name,
+        enabled: rule_data[:enabled] != false && rule_data['enabled'] != false,
+        window: rule_data[:window] || rule_data['window'] || @root_cause_window,
+        severity: rule_data[:severity] || rule_data['severity'] || 'critical',
+        conditions: normalize_conditions(rule_data[:conditions] || rule_data['conditions'] || [])
+      }
+    end
+
+    def normalize_conditions(conditions)
+      conditions.map do |cond|
+        {
+          type: cond[:type] || cond['type'],
+          metric: cond[:metric] || cond['metric'],
+          field: (cond[:field] || cond['field'] || 'message').to_sym,
+          operator: (cond[:operator] || cond['operator'] || 'regex').to_sym,
+          pattern: cond[:pattern] || cond['pattern'],
+          value: cond[:value] || cond['value'],
+          min: cond[:min] || cond['min'],
+          max: cond[:max] || cond['max']
+        }
+      end
+    end
+
     def detect_root_cause(alert)
       now = Time.now.to_i
       
-      ROOT_CAUSE_RULES.each do |rule|
-        rule_key = rule[:name]
+      @root_cause_rules.each_pair do |rule_name, rule|
+        next unless rule.enabled
         
-        alert_category = categorize_alert(alert, rule)
-        next unless alert_category
+        matched_conditions = []
+        
+        rule.conditions.each do |condition|
+          if RuleMatcher.match?(alert, condition)
+            matched_conditions << condition
+          end
+        end
+        
+        next if matched_conditions.empty?
         
         tracked_alerts = nil
         
-        @root_cause_tracker.compute(rule_key) do |old_tracker|
+        @root_cause_tracker.compute(rule_name) do |old_tracker|
           tracker = old_tracker || {
-            alerts: {},
+            conditions_met: {},
             first_seen: now,
-            categories_found: Set.new
+            alerts_by_condition: {}
           }
           
-          tracker[:alerts][alert_category] ||= []
-          tracker[:alerts][alert_category] << alert
-          tracker[:categories_found].add(alert_category)
-          
-          tracker[:alerts][alert_category].select! do |a|
-            (now - (a[:timestamp]&.to_i || now)) <= (rule[:window] || @root_cause_window)
+          matched_conditions.each do |condition|
+            condition_key = condition_key(condition)
+            tracker[:conditions_met][condition_key] = now
+            tracker[:alerts_by_condition][condition_key] ||= []
+            tracker[:alerts_by_condition][condition_key] << alert
+            
+            window = rule.window || @root_cause_window
+            tracker[:alerts_by_condition][condition_key].select! do |a|
+              (now - (a[:timestamp]&.to_i || now)) <= window
+            end
           end
           
-          all_required_found = rule[:required_alerts].all? do |required|
-            required_category = categorize_required_alert(required)
-            tracker[:categories_found].include?(required_category) &&
-              tracker[:alerts][required_category]&.any?
+          all_conditions_met = rule.conditions.all? do |condition|
+            condition_key = condition_key(condition)
+            last_met = tracker[:conditions_met][condition_key]
+            window = rule.window || @root_cause_window
+            
+            last_met && (now - last_met <= window) &&
+              tracker[:alerts_by_condition][condition_key]&.any?
           end
           
-          if all_required_found
-            tracked_alerts = tracker[:alerts].values.flatten
-            { alerts: {}, first_seen: now, categories_found: Set.new }
+          if all_conditions_met
+            tracked_alerts = tracker[:alerts_by_condition].values.flatten.uniq { |a| a[:id] }
+            { conditions_met: {}, first_seen: now, alerts_by_condition: {} }
           else
             tracker
           end
@@ -152,37 +411,19 @@ module Rizhi
       nil
     end
 
-    def categorize_alert(alert, rule)
-      rule[:required_alerts].each do |required|
-        category = categorize_required_alert(required)
-        return category if alert_matches_required?(alert, required)
-      end
-      nil
-    end
-
-    def categorize_required_alert(required)
-      "#{required[:type]}:#{required[:metric]}:#{required[:pattern]}"
-    end
-
-    def alert_matches_required?(alert, required)
-      return false unless alert[:type].to_s == required[:type].to_s
-      return false unless alert[:metric].to_s == required[:metric].to_s
-      
-      message = alert[:message] || ''
-      pattern = required[:pattern]
-      
-      message.include?(pattern) || message.downcase.include?(pattern.downcase)
+    def condition_key(condition)
+      "#{condition[:type]}:#{condition[:metric]}:#{condition[:field]}"
     end
 
     def create_root_cause_alert(rule, original_alerts)
       {
         id: SecureRandom.uuid,
         type: 'root_cause',
-        rule_name: rule[:name],
-        display_name: rule[:display_name],
+        rule_name: rule.name,
+        display_name: rule.display_name,
         service: 'system',
-        severity: rule[:severity] || 'critical',
-        message: "根因事件: #{rule[:display_name]} (聚合了 #{original_alerts.size} 条相关告警)",
+        severity: rule.severity || 'critical',
+        message: "根因事件: #{rule.display_name} (聚合了 #{original_alerts.size} 条相关告警)",
         value: original_alerts.size,
         timestamp: Time.now,
         context: {

@@ -115,7 +115,7 @@ module Rizhi
       
       alerting_config = @config[:alerting] || {}
       if alerting_config[:enabled] != false
-        @alert_manager = AlertManager.new(@config, @logger)
+        @alert_manager = AlertManager.new(@config, @logger, @redis_store)
       end
     end
 
@@ -209,6 +209,7 @@ module Rizhi
       WebApp.set :redis_store, @redis_store
       WebApp.set :influxdb_store, @influxdb_store
       WebApp.set :logger, @logger
+      WebApp.set :alert_manager, @alert_manager
       
       if web_config[:basic_auth] && web_config[:basic_auth][:enabled]
         WebApp.set :basic_auth_enabled, true

@@ -32,7 +32,39 @@ module Rizhi
         max_aggregated_alerts: 10,
         root_cause_detection: {
           enabled: true,
-          window: 60
+          window: 60,
+          rules: [
+            {
+              name: 'database_connection_pool_exhaustion',
+              display_name: '数据库连接池耗尽',
+              enabled: true,
+              window: 60,
+              severity: 'critical',
+              conditions: [
+                {
+                  type: 'threshold',
+                  metric: 'error_count',
+                  field: 'message',
+                  operator: 'regex',
+                  pattern: '502'
+                },
+                {
+                  type: 'anomaly',
+                  metric: 'duration',
+                  field: 'message',
+                  operator: 'regex',
+                  pattern: 'timeout|超时'
+                },
+                {
+                  type: 'threshold',
+                  metric: 'query_duration',
+                  field: 'message',
+                  operator: 'regex',
+                  pattern: 'slow_query|慢查询'
+                }
+              ]
+            }
+          ]
         },
         alert_compression: {
           enabled: true,
